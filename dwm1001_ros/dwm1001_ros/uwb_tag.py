@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import re
 import sys
 import time
 import serial
@@ -8,6 +9,13 @@ from rclpy.node import Node
 
 from dwm1001_ros_interfaces.msg import UWBMeas, Anchor, TagLocation
 from std_msgs.msg import String
+
+# a range line streamed by "les", e.g. "DA12[0.01,0.01,0.00]=0.28" or
+# "A130[0.00,0.00,0.00,100]=0.24" (newer firmware prefixes "POS[...]")
+RANGE_LINE = re.compile(rb"[0-9A-Fa-f]{4}\[[^\]]*\]=-?\d")
+# "les" toggles the range stream on/off: without range data for this long the
+# stream is assumed to be switched off and "les" is sent again [s]
+STREAM_WATCHDOG = 3.0
 
 
 class UWBTag(Node):
@@ -26,6 +34,8 @@ class UWBTag(Node):
         self.tim2 = None
         self.received = 0
         self.failures = 0
+        self.last_range_t = -float("inf")  # time.monotonic() of the last range data
+        self.les_toggle_t = -float("inf")  # time.monotonic() of the last "les" sent
 
         # open the port and start publishing
         self.serial_setup()
@@ -89,12 +99,32 @@ class UWBTag(Node):
 
     def close_serial(self):
         self.get_logger().info("Closing connection")
-        try:
-            self.ser.write(b"les\r")
-        except serial.SerialException as ex:
-            self.get_logger().fatal("Serial exception [%s]" % ex)
-        time.sleep(0.1)
+        # "les" toggles the stream, only send it when the stream is surely on,
+        # otherwise it would be left streaming for the next start
+        if time.monotonic() - self.last_range_t < 1.0:
+            try:
+                self.ser.write(b"les\r")
+            except serial.SerialException as ex:
+                self.get_logger().fatal("Serial exception [%s]" % ex)
+            time.sleep(0.1)
         self.get_logger().info("Connection to tag closed")
+
+    def stop_stream_if_running(self, listen=0.6):
+        """the tag may still be streaming ranges (e.g. after an unclean exit), in
+        which case the "les" sent by set_uwb_mode would switch the stream off"""
+        self.ser.reset_input_buffer()
+        deadline = time.monotonic() + listen
+        while time.monotonic() < deadline:
+            try:
+                line = self.ser.readline()
+            except serial.SerialException:
+                return
+            if RANGE_LINE.search(line) or line.startswith(b"POS["):
+                self.get_logger().info("The tag is still streaming ranges, stopping the stream")
+                self.ser.write(b"les\r")
+                time.sleep(0.3)
+                self.ser.reset_input_buffer()
+                return
 
     def set_uwb_mode(self):
         self.get_logger().info("Setting UWB tag")
@@ -102,6 +132,7 @@ class UWBTag(Node):
         time.sleep(0.5)
         self.ser.write(b"\r")
         time.sleep(0.5)
+        self.stop_stream_if_running()
         # obtain the ID
         self.ser.write(b"si\r")
         time.sleep(0.5)
@@ -128,6 +159,7 @@ class UWBTag(Node):
             raise RuntimeError("Cannot retrieve the module ID")
         time.sleep(0.1)
         self.ser.write(b"les\r")
+        self.les_toggle_t = time.monotonic()
         time.sleep(0.3)
         self.get_logger().info("Setup done")
         return id
@@ -204,7 +236,7 @@ class UWBTag(Node):
                         p[2] = p[2][:-4]
                         conf = 1.
                     else:
-                        conf = float(p[4])/100
+                        conf = float(p[3])/100
                     
                     if conf > 0:
                         a.location.x = float(p[0])
@@ -251,6 +283,18 @@ class UWBTag(Node):
                 self.get_logger().warning("Empty message received", throttle_duration_sec=5.0)
             elif len(meas.measurements) == 0 and not no_warn:
                 self.get_logger().warning("Message with no range data, received:[%s]" % str(data))
+            now = time.monotonic()
+            if len(meas.measurements) > 0:
+                self.last_range_t = now
+            elif now - max(self.last_range_t, self.les_toggle_t) > STREAM_WATCHDOG:
+                # no ranges: the anchor is out of range / off, or the stream is
+                # switched off -> toggle it (repeats until ranges arrive)
+                self.get_logger().warning(
+                    "No range data for %.0f s, toggling the range stream (les)" % STREAM_WATCHDOG,
+                    throttle_duration_sec=30.0,
+                )
+                self.ser.write(b"les\r")
+                self.les_toggle_t = now
             self.pub1.publish(meas)
             if est_received:
                 self.pub2.publish(est)
