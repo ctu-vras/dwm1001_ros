@@ -62,7 +62,7 @@ class UWBTag(Node):
 
     def test_connection(self):
         if self.received == 0:
-            self.get_logger().warn("No data received in the last 3 seconds")
+            self.get_logger().warning("No data received in the last 3 seconds")
             self.log_sound("T W R: No data received in the last 3 seconds")
             self.failures += 1
         else:
@@ -248,9 +248,9 @@ class UWBTag(Node):
                     self.get_logger().error("Unknown message from the tag [%s]" % (data))
                     break
             if len(data) == 0 and not no_warn:
-                self.get_logger().warn("Empty message received")
+                self.get_logger().warning("Empty message received", throttle_duration_sec=5.0)
             elif len(meas.measurements) == 0 and not no_warn:
-                self.get_logger().warn("Message with no range data, received:[%s]" % str(data))
+                self.get_logger().warning("Message with no range data, received:[%s]" % str(data))
             self.pub1.publish(meas)
             if est_received:
                 self.pub2.publish(est)
